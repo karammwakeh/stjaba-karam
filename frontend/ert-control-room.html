@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Al Rehab ERT Control Room Demo</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.css"/>
+<style>
+html,body{height:100%;margin:0;padding:0;font-family:Arial}
+#map{height:85vh}
+#top{padding:8px;background:#f3f4f6;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button{padding:6px 12px;cursor:pointer;background:#3b82f6;color:white;border:none;border-radius:4px;font-size:13px}
+button:hover{background:#2563eb}
+button.active{background:#10b981}
+button.danger{background:#ef4444}
+button.danger:hover{background:#dc2626}
+#status{margin-left:auto;font-size:13px;color:#666}
+.status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px}
+.status-connected{background:#10b981}
+.status-disconnected{background:#ef4444}
+#log{height:15vh;overflow:auto;background:#fff;padding:6px;font-size:12px;border-top:1px solid #e5e7eb}
+.checkin-notification{
+  position:fixed;
+  top:50%;
+  left:50%;
+  transform:translate(-50%,-50%);
+  background:#10b981;
+  color:white;
+  padding:20px 40px;
+  border-radius:8px;
+  font-size:20px;
+  font-weight:bold;
+  box-shadow:0 4px 6px rgba(0,0,0,0.3);
+  z-index:9999;
+  animation:fadeInOut 2.5s ease-in-out;
+}
+@keyframes fadeInOut{
+  0%{opacity:0;transform:translate(-50%,-50%) scale(0.8)}
+  20%{opacity:1;transform:translate(-50%,-50%) scale(1)}
+  80%{opacity:1;transform:translate(-50%,-50%) scale(1)}
+  100%{opacity:0;transform:translate(-50%,-50%) scale(0.8)}
+}
+.vehicle-select-popup{
+  max-width:200px;
+}
+.vehicle-select-popup button{
+  width:100%;
+  margin:3px 0;
+  padding:8px;
+  font-size:12px;
+}
+.leaflet-routing-container{
+  display:none;
+}
+</style>
+</head>
+<body>
+<div id="top">
+  <div><strong>🚒 Al Rehab ERT Control Room</strong></div>
+  <button id="btnCenter">Center Map</button>
+  <button id="btnAddVehicle">➕ Add Vehicle</button>
+  <button id="btnPlaceIncident">📍 Place Incident</button>
+  <button id="btnClearAll" class="danger">🗑️ Clear All</button>
+  <div id="status">
+    <span class="status-dot status-disconnected" id="statusDot"></span>
+    <span id="statusText">Connecting...</span>
+  </div>
+</div>
+<div id="map"></div>
+<div id="log"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.js"></script>
+<script>
+const API = 'http://localhost:8000';
+const map = L.map('map').setView([30.0610764, 31.4816112], 15);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, 
+  attribution: '© OSM'
+}).addTo(map);
+
+// Store vehicles and incidents
+let vehicles = new Map(); // id -> {marker, position, assigned, routeControl, animationInterval}
+let incidents = new Map(); // id -> {marker, position, assignedVehicle}
+let vehicleCounter = 1;
+let incidentCounter = 1;
+let isConnected = false;
+
+// Fire truck icon
+const firetruckIcon = L.divIcon({
+  html: `<div style="font-size:32px;line-height:1;text-align:center;">🚒</div>`,
+  className: '',
+  iconSize: [32, 32],
+  iconAnchor: [16, 16]
+});
+
+// Incident icon
+const incidentIcon = L.divIcon({
+  html: `<div style="font-size:36px;line-height:1;text-align:center;">🔥</div>`,
+  className: '',
+  iconSize: [36, 36],
+  iconAnchor: [18, 18]
+});
+
+function log(msg) { 
+  const d = document.getElementById('log'); 
+  const time = new Date().toLocaleTimeString();
+  d.innerHTML = `${time} - ${msg}<br/>` + d.innerHTML; 
+}
+
+function updateStatus(connected) {
+  isConnected = connected;
+  const dot = document.getElementById('statusDot');
+  const text = document.getElementById('statusText');
+  
+  if (connected) {
+    dot.className = 'status-dot status-connected';
+    text.textContent = 'Connected';
+  } else {
+    dot.className = 'status-dot status-disconnected';
+    text.textContent = 'Disconnected';
+  }
+}
+
+function showCheckInNotification(vehicleId, incidentId) {
+  const notification = document.createElement('div');
+  notification.className = 'checkin-notification';
+  notification.textContent = `✓ ${vehicleId} CHECKED IN at ${incidentId}`;
+  document.body.appendChild(notification);
+  
+  setTimeout(() => {
+    document.body.removeChild(notification);
+  }, 2500);
+}
+
+function checkDistance(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const φ1 = lat1 * Math.PI / 180;
+  const φ2 = lat2 * Math.PI / 180;
+  const Δφ = (lat2 - lat1) * Math.PI / 180;
+  const Δλ = (lng2 - lng1) * Math.PI / 180;
+
+  const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) +
+            Math.cos(φ1) * Math.cos(φ2) *
+            Math.sin(Δλ/2) * Math.sin(Δλ/2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+
+  return R * c;
+}
+
+function addVehicle(lat, lng, id = null) {
+  const vehicleId = id || `vehicle-${vehicleCounter++}`;
+  
+  const marker = L.marker([lat, lng], {
+    icon: firetruckIcon,
+    draggable: true
+  });
+  
+  marker.bindPopup(`
+    <div style="text-align:center;">
+      <strong>${vehicleId}</strong><br/>
+      <small>Drag to move</small><br/>
+      <button onclick="removeVehicle('${vehicleId}')" style="margin-top:5px;background:#ef4444;">Remove</button>
+    </div>
+  `);
+  
+  marker.on('dragend', function(e) {
+    const pos = e.target.getLatLng();
+    vehicles.get(vehicleId).position = {lat: pos.lat, lng: pos.lng};
+    updateVehicleOnBackend(vehicleId);
+  });
+  
+  marker.addTo(map);
+  
+  vehicles.set(vehicleId, {
+    marker: marker,
+    position: {lat, lng},
+    assigned: null,
+    routeControl: null,
+    animationInterval: null
+  });
+  
+  updateVehicleOnBackend(vehicleId);
+  log(`Added ${vehicleId} at ${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+}
+
+function removeVehicle(vehicleId) {
+  const vehicle = vehicles.get(vehicleId);
+  if (!vehicle) return;
+  
+  if (vehicle.routeControl) {
+    map.removeControl(vehicle.routeControl);
+  }
+  if (vehicle.animationInterval) {
+    clearInterval(vehicle.animationInterval);
+  }
+  map.removeLayer(vehicle.marker);
+  vehicles.delete(vehicleId);
+  log(`Removed ${vehicleId}`);
+}
+
+window.removeVehicle = removeVehicle;
+
+async function updateVehicleOnBackend(vehicleId) {
+  const vehicle = vehicles.get(vehicleId);
+  if (!vehicle) return;
+  
+  try {
+    await fetch(API + '/update', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        vehicle_id: vehicleId,
+        lat: vehicle.position.lat,
+        lng: vehicle.position.lng,
+        speed: 0,
+        status: vehicle.assigned ? 'assigned' : 'available'
+      })
+    });
+    updateStatus(true);
+  } catch(e) {
+    updateStatus(false);
+  }
+}
+
+async function addIncident(lat, lng) {
+  const incidentId = `incident-${incidentCounter++}`;
+  
+  try {
+    const res = await fetch(API + '/incident', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        id: incidentId,
+        lat: lat,
+        lng: lng,
+        desc: 'Emergency incident'
+      })
+    });
+    
+    if (res.ok) {
+      const marker = L.marker([lat, lng], {
+        icon: incidentIcon
+      });
+      
+      // Create popup with vehicle selection
+      let popupContent = `<div class="vehicle-select-popup"><strong>${incidentId}</strong><br/>`;
+      
+      if (vehicles.size === 0) {
+        popupContent += `<small>No vehicles available</small>`;
+      } else {
+        popupContent += `<small>Assign vehicle:</small><br/>`;
+        vehicles.forEach((v, vId) => {
+          const status = v.assigned ? '(Busy)' : '(Available)';
+          popupContent += `<button onclick="assignVehicle('${vId}','${incidentId}')">${vId} ${status}</button>`;
+        });
+      }
+      
+      popupContent += `<button onclick="removeIncident('${incidentId}')" style="background:#ef4444;margin-top:5px;">Remove</button></div>`;
+      
+      marker.bindPopup(popupContent);
+      marker.addTo(map);
+      
+      incidents.set(incidentId, {
+        marker: marker,
+        position: {lat, lng},
+        assignedVehicle: null
+      });
+      
+      log(`Added ${incidentId} at ${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+    }
+  } catch(e) {
+    log('Error adding incident: ' + e.message);
+  }
+}
+
+function removeIncident(incidentId) {
+  const incident = incidents.get(incidentId);
+  if (!incident) return;
+  
+  // Clear vehicle assignment
+  if (incident.assignedVehicle) {
+    const vehicle = vehicles.get(incident.assignedVehicle);
+    if (vehicle) {
+      vehicle.assigned = null;
+      if (vehicle.routeControl) {
+        map.removeControl(vehicle.routeControl);
+        vehicle.routeControl = null;
+      }
+      if (vehicle.animationInterval) {
+        clearInterval(vehicle.animationInterval);
+        vehicle.animationInterval = null;
+      }
+    }
+  }
+  
+  map.removeLayer(incident.marker);
+  incidents.delete(incidentId);
+  
+  // Delete from backend
+  fetch(API + `/incident/${incidentId}`, {method: 'DELETE'}).catch(e => {});
+  
+  log(`Removed ${incidentId}`);
+}
+
+window.removeIncident = removeIncident;
+
+function assignVehicle(vehicleId, incidentId) {
+  const vehicle = vehicles.get(vehicleId);
+  const incident = incidents.get(incidentId);
+  
+  if (!vehicle || !incident) return;
+  
+  // Clear previous assignment
+  if (vehicle.routeControl) {
+    map.removeControl(vehicle.routeControl);
+  }
+  if (vehicle.animationInterval) {
+    clearInterval(vehicle.animationInterval);
+  }
+  
+  vehicle.assigned = incidentId;
+  incident.assignedVehicle = vehicleId;
+  
+  log(`Assigned ${vehicleId} to ${incidentId}`);
+  
+  // Create route
+  const routeControl = L.Routing.control({
+    waypoints: [
+      L.latLng(vehicle.position.lat, vehicle.position.lng),
+      L.latLng(incident.position.lat, incident.position.lng)
+    ],
+    routeWhileDragging: false,
+    addWaypoints: false,
+    lineOptions: {
+      styles: [{color: '#3b82f6', weight: 4, opacity: 0.7}]
+    },
+    createMarker: () => null // Don't create markers
+  }).addTo(map);
+  
+  vehicle.routeControl = routeControl;
+  
+  // Animate vehicle along route
+  routeControl.on('routesfound', function(e) {
+    const route = e.routes[0];
+    const coords = route.coordinates;
+    
+    if (coords.length < 2) return;
+    
+    let step = 0;
+    const totalSteps = coords.length;
+    const speed = 100; // milliseconds per step
+    
+    vehicle.animationInterval = setInterval(() => {
+      if (step >= totalSteps) {
+        clearInterval(vehicle.animationInterval);
+        vehicle.animationInterval = null;
+        
+        // Check if arrived
+        const dist = checkDistance(
+          vehicle.position.lat, vehicle.position.lng,
+          incident.position.lat, incident.position.lng
+        );
+        
+        if (dist < 100) {
+          showCheckInNotification(vehicleId, incidentId);
+          setTimeout(() => {
+            removeIncident(incidentId);
+          }, 2500);
+        }
+        return;
+      }
+      
+      const coord = coords[step];
+      vehicle.position = {lat: coord.lat, lng: coord.lng};
+      vehicle.marker.setLatLng([coord.lat, coord.lng]);
+      updateVehicleOnBackend(vehicleId);
+      step++;
+    }, speed);
+  });
+}
+
+window.assignVehicle = assignVehicle;
+
+// Initialize with one vehicle
+const center = map.getCenter();
+addVehicle(center.lat, center.lng);
+
+// Button handlers
+document.getElementById('btnCenter').addEventListener('click', () => {
+  map.setView([30.0610764, 31.4816112], 15);
+  log('Map centered');
+});
+
+document.getElementById('btnAddVehicle').addEventListener('click', () => {
+  const center = map.getCenter();
+  addVehicle(center.lat + (Math.random() - 0.5) * 0.01, center.lng + (Math.random() - 0.5) * 0.01);
+});
+
+document.getElementById('btnPlaceIncident').addEventListener('click', () => {
+  const center = map.getCenter();
+  addIncident(center.lat, center.lng);
+});
+
+document.getElementById('btnClearAll').addEventListener('click', async () => {
+  // Clear all vehicles
+  vehicles.forEach((v, id) => removeVehicle(id));
+  
+  // Clear all incidents
+  incidents.forEach((inc, id) => removeIncident(id));
+  
+  // Clear backend
+  try {
+    await fetch(API + '/incidents', {method: 'DELETE'});
+  } catch(e) {}
+  
+  vehicleCounter = 1;
+  incidentCounter = 1;
+  
+  // Add one vehicle back
+  const center = map.getCenter();
+  addVehicle(center.lat, center.lng);
+  
+  log('Cleared all data');
+});
+
+// Map click to add incident
+map.on('click', (e) => {
+  addIncident(e.latlng.lat, e.latlng.lng);
+});
+
+</script>
+</body>
+</html>
